@@ -67,6 +67,10 @@ VIVIAN_CONFIG = {
         "!work-today - Today's work schedule",
         "!work-upcoming [days] - Upcoming work events (default: 7)",
         "!work-schedule [timeframe] - Flexible work schedule view",
+        "!tasks - Recurring routines & to-dos due today",
+        "!add-task <desc> | <freq> [| time] [| date] - Add a routine/to-do",
+        "!done <task> - Mark a task done for today",
+        "!add-event <title> | <date> [| time] [| recurrence] - Add a calendar event",
         "!pr-research <query> - Strategic PR research",
         "!news-monitor <query> - News monitoring and analysis",
         "!communications <topic> - Communications strategy insights",
@@ -100,7 +104,12 @@ CALENDAR_SCOPES = [
     'https://www.googleapis.com/auth/gmail.modify',
     'https://www.googleapis.com/auth/calendar',
     'https://www.googleapis.com/auth/drive.readonly',
-    'https://www.googleapis.com/auth/spreadsheets.readonly'
+    # NOTE: full (non-readonly) spreadsheets scope is required so Vivian can
+    # write task completions back to the Tasks tab. Reads work with either
+    # scope, but marking tasks done / adding tasks needs write access.
+    # If the existing OAuth token was minted with spreadsheets.readonly,
+    # re-authorize GMAIL_TOKEN_JSON to grant this scope (writes will 403 until then).
+    'https://www.googleapis.com/auth/spreadsheets'
 ]
 
 # Validate critical environment variables
@@ -612,8 +621,11 @@ def get_work_morning_briefing():
         # Get email context for briefing
         email_metrics = get_email_metrics()
         priority_emails = get_priority_emails(3)
-        
-        briefing = f"🌅 **Good Morning! Work Briefing for {current_time}**\n\n{today_schedule}\n\n{tomorrow_preview}\n\n{email_metrics}\n\n{priority_emails}"
+
+        # Routines / recurring tasks due today (from the Tasks sheet)
+        tasks_due = get_tasks_due_today()
+
+        briefing = f"🌅 **Good Morning! Work Briefing for {current_time}**\n\n{today_schedule}\n\n{tasks_due}\n\n{tomorrow_preview}\n\n{email_metrics}\n\n{priority_emails}"
         
         return briefing
         
@@ -699,6 +711,405 @@ def export_work_data_for_rose():
             'work_events': [],
             'pr_insights': []
         }
+
+# ============================================================================
+# RECURRING TASKS & ONE-OFF EVENTS
+# ----------------------------------------------------------------------------
+# Two complementary stores, both living in services Vivian already uses:
+#   1. Google Calendar  -> one-off and recurring *timed* events (RRULE).
+#   2. Google Sheets     -> recurring routines / habits and to-dos you check
+#                           off. A "Tasks" tab with simple, human-editable
+#                           columns; Vivian computes what is due each day.
+# Nothing is stored locally, so everything survives container restarts.
+# ============================================================================
+
+TASKS_SHEET_NAME = os.getenv('VIVIAN_TASKS_SHEET_NAME', 'Tasks')
+
+# Column order expected on the Tasks tab (row 1 is a header row):
+#   A: Task        - description, e.g. "Morning vitamins"
+#   B: Type        - "recurring" or "oneoff"
+#   C: Frequency   - recurring: daily | weekdays | weekends |
+#                                weekly:Mon,Wed | monthly:15 | monthly:last
+#                    oneoff:    (leave blank, uses Date)
+#   D: Time        - optional, e.g. "7:00 AM" (display only)
+#   E: Date        - YYYY-MM-DD. oneoff = due date; recurring = anchor/start
+#   F: Last Done   - YYYY-MM-DD, managed by Vivian
+#   G: Status      - active | done | paused (default active)
+#   H: Notes       - optional free text
+TASKS_HEADER = ['Task', 'Type', 'Frequency', 'Time', 'Date', 'Last Done', 'Status', 'Notes']
+
+_WEEKDAY_ABBR = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+# Map flexible day spellings -> Python weekday() index and -> RRULE BYDAY code
+_DAY_TO_IDX = {
+    'mon': 0, 'monday': 0, 'tue': 1, 'tues': 1, 'tuesday': 1,
+    'wed': 2, 'weds': 2, 'wednesday': 2, 'thu': 3, 'thur': 3, 'thurs': 3, 'thursday': 3,
+    'fri': 4, 'friday': 4, 'sat': 5, 'saturday': 5, 'sun': 6, 'sunday': 6,
+}
+_IDX_TO_BYDAY = ['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU']
+
+
+def get_sheets_service():
+    """Build a Google Sheets service reusing the calendar/Gmail OAuth credentials."""
+    if not calendar_service:
+        return None
+    try:
+        oauth_credentials = calendar_service._http.credentials
+        return build('sheets', 'v4', credentials=oauth_credentials)
+    except Exception as e:
+        print(f"❌ Could not build Sheets service: {e}")
+        return None
+
+
+def _get_tasks_spreadsheet_id():
+    return os.getenv('VIVIAN_DRIVE_FILE_ID', '1s42vLc5n3VildpkdVdBMyMNFPzBcXqggqlB4E758Nq4')
+
+
+def _parse_date(value):
+    """Parse a YYYY-MM-DD string into a date, tolerating blanks/whitespace."""
+    if not value:
+        return None
+    try:
+        return datetime.strptime(value.strip(), '%Y-%m-%d').date()
+    except (ValueError, AttributeError):
+        return None
+
+
+def _is_last_day_of_month(d):
+    return (d + timedelta(days=1)).day == 1
+
+
+def task_due_today(task, today=None):
+    """Decide whether a single task row is due today.
+
+    `task` is a dict with keys matching TASKS_HEADER (lowercased, spaces->_).
+    Returns True/False. Anything already done today or paused is not due.
+    """
+    if today is None:
+        today = datetime.now(pytz.timezone('America/Toronto')).date()
+
+    status = (task.get('status') or 'active').strip().lower()
+    if status in ('paused', 'done'):
+        # A one-off explicitly marked done stays done; recurring tasks use
+        # Last Done (below) rather than Status to reset each day.
+        if status == 'paused':
+            return False
+        if (task.get('type') or '').strip().lower() == 'oneoff':
+            return False
+
+    # Already completed today?
+    if _parse_date(task.get('last_done')) == today:
+        return False
+
+    task_type = (task.get('type') or 'recurring').strip().lower()
+
+    if task_type == 'oneoff':
+        return _parse_date(task.get('date')) == today
+
+    # Recurring: do not surface before its start/anchor date.
+    start = _parse_date(task.get('date'))
+    if start and today < start:
+        return False
+
+    return frequency_matches(task.get('frequency'), today)
+
+
+def frequency_matches(frequency, day):
+    """Return True if a recurring frequency spec fires on `day` (a date)."""
+    if not frequency:
+        return False
+    spec = frequency.strip().lower()
+
+    if spec == 'daily':
+        return True
+    if spec == 'weekdays':
+        return day.weekday() < 5
+    if spec == 'weekends':
+        return day.weekday() >= 5
+
+    if spec.startswith('weekly'):
+        # weekly:Mon,Wed  (no day list => every week on the anchor's weekday is
+        # ambiguous, so treat bare "weekly" as matching today's weekday only when
+        # a day list is supplied; otherwise require an explicit day).
+        _, _, days = spec.partition(':')
+        wanted = {_DAY_TO_IDX[d.strip()] for d in days.split(',') if d.strip() in _DAY_TO_IDX}
+        return day.weekday() in wanted
+
+    if spec.startswith('monthly'):
+        _, _, which = spec.partition(':')
+        which = which.strip()
+        if which == 'last':
+            return _is_last_day_of_month(day)
+        if which.isdigit():
+            return day.day == int(which)
+        # bare "monthly" => first of month
+        return day.day == 1
+
+    return False
+
+
+def read_tasks():
+    """Read the Tasks tab and return a list of normalized task dicts.
+
+    Each dict carries a `_row` index (1-based sheet row) so writes can target it.
+    Returns (tasks, error_message). On success error_message is None.
+    """
+    sheets_service = get_sheets_service()
+    if not sheets_service:
+        return [], "Sheets service unavailable (calendar/OAuth not initialized)"
+
+    try:
+        result = sheets_service.spreadsheets().values().get(
+            spreadsheetId=_get_tasks_spreadsheet_id(),
+            range=f'{TASKS_SHEET_NAME}!A:H'
+        ).execute()
+    except HttpError as e:
+        if 'Unable to parse range' in str(e):
+            return [], (f"No '{TASKS_SHEET_NAME}' tab found. Create a tab named "
+                        f"'{TASKS_SHEET_NAME}' with columns: {', '.join(TASKS_HEADER)}")
+        return [], f"Could not read Tasks tab: {e}"
+    except Exception as e:
+        return [], f"Could not read Tasks tab: {e}"
+
+    rows = result.get('values', [])
+    if not rows:
+        return [], None
+
+    # Skip the header row if present (first cell looks like our header).
+    start_idx = 0
+    if rows and rows[0] and rows[0][0].strip().lower() in ('task', 'tasks'):
+        start_idx = 1
+
+    keys = ['task', 'type', 'frequency', 'time', 'date', 'last_done', 'status', 'notes']
+    tasks = []
+    for offset, row in enumerate(rows[start_idx:]):
+        if not row or not (row[0] if row else '').strip():
+            continue
+        padded = (row + [''] * len(keys))[:len(keys)]
+        task = {k: (v.strip() if isinstance(v, str) else v) for k, v in zip(keys, padded)}
+        task['_row'] = start_idx + offset + 1  # 1-based row number in the sheet
+        tasks.append(task)
+
+    return tasks, None
+
+
+def get_tasks_due_today(today=None):
+    """Format the routines/to-dos due today for a briefing or command."""
+    tasks, error = read_tasks()
+    if error:
+        return f"✅ **Today's Routines & Tasks:** {error}"
+    if not tasks:
+        return "✅ **Today's Routines & Tasks:** No tasks defined yet"
+
+    if today is None:
+        today = datetime.now(pytz.timezone('America/Toronto')).date()
+
+    due = [t for t in tasks if task_due_today(t, today)]
+    if not due:
+        return "✅ **Today's Routines & Tasks:** All clear — nothing due 🎉"
+
+    # Sort: timed items first (by time), then untimed, alphabetical.
+    def sort_key(t):
+        return (0 if t.get('time') else 1, t.get('time', ''), t.get('task', '').lower())
+
+    lines = []
+    for t in sorted(due, key=sort_key):
+        time_str = f"{t['time']} — " if t.get('time') else ""
+        tag = "🔁" if (t.get('type') or 'recurring').lower() != 'oneoff' else "📌"
+        lines.append(f"• {tag} {time_str}{t['task']}")
+
+    return f"✅ **Today's Routines & Tasks:** {len(due)} due\n\n" + "\n".join(lines[:20])
+
+
+def add_task(task, task_type='recurring', frequency='', time='', date='', notes=''):
+    """Append a new task/routine row to the Tasks tab."""
+    sheets_service = get_sheets_service()
+    if not sheets_service:
+        return "❌ Cannot add task: Sheets service unavailable"
+
+    task_type = (task_type or 'recurring').strip().lower()
+    if task_type not in ('recurring', 'oneoff'):
+        task_type = 'recurring'
+
+    # A one-off with no date defaults to today; a recurring with no date leaves
+    # the anchor blank (fires whenever its frequency matches).
+    toronto_today = datetime.now(pytz.timezone('America/Toronto')).date().isoformat()
+    if task_type == 'oneoff' and not date:
+        date = toronto_today
+
+    row = [task, task_type, frequency, time, date, '', 'active', notes]
+    try:
+        sheets_service.spreadsheets().values().append(
+            spreadsheetId=_get_tasks_spreadsheet_id(),
+            range=f'{TASKS_SHEET_NAME}!A:H',
+            valueInputOption='USER_ENTERED',
+            insertDataOption='INSERT_ROWS',
+            body={'values': [row]}
+        ).execute()
+    except HttpError as e:
+        if e.resp.status == 403:
+            return ("❌ Cannot add task: the OAuth token lacks Sheets write access. "
+                    "Re-authorize GMAIL_TOKEN_JSON with the full spreadsheets scope.")
+        if 'Unable to parse range' in str(e):
+            return (f"❌ No '{TASKS_SHEET_NAME}' tab found. Create a tab named "
+                    f"'{TASKS_SHEET_NAME}' with columns: {', '.join(TASKS_HEADER)}")
+        return f"❌ Could not add task: {e}"
+    except Exception as e:
+        return f"❌ Could not add task: {e}"
+
+    detail = f"{task_type}"
+    if frequency:
+        detail += f", {frequency}"
+    if time:
+        detail += f", {time}"
+    if date:
+        detail += f", {date}"
+    return f"✅ Added task: **{task}** ({detail})"
+
+
+def complete_task(task_name):
+    """Mark a task done: stamp Last Done = today (and Status=done for one-offs)."""
+    sheets_service = get_sheets_service()
+    if not sheets_service:
+        return "❌ Cannot update task: Sheets service unavailable"
+
+    tasks, error = read_tasks()
+    if error:
+        return f"❌ {error}"
+
+    name = (task_name or '').strip().lower()
+    matches = [t for t in tasks if t['task'].strip().lower() == name]
+    if not matches:
+        # Fall back to a partial match for convenience.
+        matches = [t for t in tasks if name and name in t['task'].strip().lower()]
+    if not matches:
+        return f"❌ No task matching “{task_name}” found"
+    if len(matches) > 1:
+        names = ", ".join(f"“{t['task']}”" for t in matches[:5])
+        return f"❓ Multiple tasks match “{task_name}”: {names}. Be more specific."
+
+    target = matches[0]
+    today = datetime.now(pytz.timezone('America/Toronto')).date().isoformat()
+    new_status = 'done' if (target.get('type') or '').lower() == 'oneoff' else (target.get('status') or 'active')
+
+    try:
+        sheets_service.spreadsheets().values().update(
+            spreadsheetId=_get_tasks_spreadsheet_id(),
+            range=f"{TASKS_SHEET_NAME}!F{target['_row']}:G{target['_row']}",
+            valueInputOption='USER_ENTERED',
+            body={'values': [[today, new_status]]}
+        ).execute()
+    except HttpError as e:
+        if e.resp.status == 403:
+            return ("❌ Cannot update task: the OAuth token lacks Sheets write access. "
+                    "Re-authorize GMAIL_TOKEN_JSON with the full spreadsheets scope.")
+        return f"❌ Could not update task: {e}"
+    except Exception as e:
+        return f"❌ Could not update task: {e}"
+
+    return f"✅ Marked done: **{target['task']}** ({today})"
+
+
+def build_recurrence_rule(recurrence):
+    """Translate a simple recurrence spec into a Google Calendar RRULE list.
+
+    Accepts: daily | weekdays | weekends | weekly | weekly:Mon,Wed |
+             monthly | monthly:15 | yearly. Returns [] for one-off/none.
+    """
+    if not recurrence:
+        return []
+    spec = recurrence.strip().lower()
+
+    if spec == 'daily':
+        return ['RRULE:FREQ=DAILY']
+    if spec == 'weekdays':
+        return ['RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR']
+    if spec == 'weekends':
+        return ['RRULE:FREQ=WEEKLY;BYDAY=SA,SU']
+    if spec.startswith('weekly'):
+        _, _, days = spec.partition(':')
+        byday = [_IDX_TO_BYDAY[_DAY_TO_IDX[d.strip()]] for d in days.split(',') if d.strip() in _DAY_TO_IDX]
+        if byday:
+            return [f"RRULE:FREQ=WEEKLY;BYDAY={','.join(byday)}"]
+        return ['RRULE:FREQ=WEEKLY']
+    if spec.startswith('monthly'):
+        _, _, which = spec.partition(':')
+        which = which.strip()
+        if which.isdigit():
+            return [f"RRULE:FREQ=MONTHLY;BYMONTHDAY={int(which)}"]
+        return ['RRULE:FREQ=MONTHLY']
+    if spec == 'yearly':
+        return ['RRULE:FREQ=YEARLY']
+    return []
+
+
+def create_calendar_event(summary, date=None, time=None, duration_minutes=60,
+                          recurrence=None, description=None, location=None):
+    """Create a one-off or recurring event on the work calendar.
+
+    date: YYYY-MM-DD (defaults to today). time: "HH:MM" 24h or "7:00 AM".
+    No time => all-day event. recurrence => see build_recurrence_rule.
+    """
+    if not calendar_service or not accessible_calendars:
+        return f"📅 **Event not created:** {CALENDAR_UNAVAILABLE_MSG}"
+
+    toronto_tz = pytz.timezone('America/Toronto')
+
+    event_date = _parse_date(date) or datetime.now(toronto_tz).date()
+
+    event_body = {'summary': summary}
+    if description:
+        event_body['description'] = description
+    if location:
+        event_body['location'] = location
+
+    if time:
+        parsed_time = None
+        for fmt in ('%H:%M', '%I:%M %p', '%I%p', '%I %p'):
+            try:
+                parsed_time = datetime.strptime(time.strip(), fmt).time()
+                break
+            except ValueError:
+                continue
+        if parsed_time is None:
+            return f"❌ Could not understand the time “{time}”. Try “9:00 AM” or “14:30”."
+
+        start_dt = toronto_tz.localize(datetime.combine(event_date, parsed_time))
+        end_dt = start_dt + timedelta(minutes=int(duration_minutes or 60))
+        event_body['start'] = {'dateTime': start_dt.isoformat(), 'timeZone': 'America/Toronto'}
+        event_body['end'] = {'dateTime': end_dt.isoformat(), 'timeZone': 'America/Toronto'}
+    else:
+        # All-day event (end date is exclusive in the Calendar API).
+        event_body['start'] = {'date': event_date.isoformat()}
+        event_body['end'] = {'date': (event_date + timedelta(days=1)).isoformat()}
+
+    rrule = build_recurrence_rule(recurrence)
+    if rrule:
+        event_body['recurrence'] = rrule
+
+    try:
+        _, calendar_id = accessible_calendars[0]
+        created = calendar_service.events().insert(
+            calendarId=calendar_id,
+            body=event_body
+        ).execute()
+    except HttpError as e:
+        if e.resp.status == 403:
+            return ("❌ Cannot create event: the OAuth token lacks Calendar write access. "
+                    "Re-authorize GMAIL_TOKEN_JSON with the full calendar scope.")
+        return f"❌ Could not create event: {e}"
+    except Exception as e:
+        return f"❌ Could not create event: {e}"
+
+    when = event_date.strftime('%a %b %d')
+    if time:
+        when += f" at {time}"
+    recur_note = f" (repeats: {recurrence})" if rrule else ""
+    link = created.get('htmlLink', '')
+    msg = f"✅ Created event: **{summary}** — {when}{recur_note}"
+    if link:
+        msg += f"\n🔗 {link}"
+    return msg
+
 
 # ============================================================================
 # PR & COMMUNICATIONS RESEARCH FUNCTIONS
@@ -942,7 +1353,47 @@ async def handle_vivian_functions_enhanced(run, thread_id):
                             output += f"({source['number']}) {source['title']} - {source['domain']}\n"
                 else:
                     output = "📰 No news monitoring query provided"
-                
+
+            # RECURRING TASKS & ONE-OFF EVENTS
+            elif function_name == "create_calendar_event":
+                summary = arguments.get('summary') or arguments.get('title', '')
+                if summary:
+                    output = create_calendar_event(
+                        summary=summary,
+                        date=arguments.get('date'),
+                        time=arguments.get('time'),
+                        duration_minutes=arguments.get('duration_minutes', 60),
+                        recurrence=arguments.get('recurrence'),
+                        description=arguments.get('description'),
+                        location=arguments.get('location'),
+                    )
+                else:
+                    output = "❌ No event title provided"
+
+            elif function_name == "get_tasks_due_today":
+                output = get_tasks_due_today()
+
+            elif function_name == "add_task":
+                task = arguments.get('task') or arguments.get('summary', '')
+                if task:
+                    output = add_task(
+                        task=task,
+                        task_type=arguments.get('type', 'recurring'),
+                        frequency=arguments.get('frequency', ''),
+                        time=arguments.get('time', ''),
+                        date=arguments.get('date', ''),
+                        notes=arguments.get('notes', ''),
+                    )
+                else:
+                    output = "❌ No task description provided"
+
+            elif function_name == "complete_task":
+                task_name = arguments.get('task') or arguments.get('task_name', '')
+                if task_name:
+                    output = complete_task(task_name)
+                else:
+                    output = "❌ No task name provided"
+
             else:
                 output = f"❓ Function {function_name} not implemented yet"
                 
@@ -1492,11 +1943,20 @@ def generate_work_briefing_embeds(briefing_type="morning"):
     # Add today's calendar
     if today_events and len(today_events) < 800:
         main_embed.add_field(
-            name="📅 Today's Schedule", 
+            name="📅 Today's Schedule",
             value=today_events,
             inline=False
         )
-    
+
+    # Add today's routines / recurring tasks due (from the Tasks sheet)
+    tasks_due = get_tasks_due_today()
+    if tasks_due and len(tasks_due) < 1024:
+        main_embed.add_field(
+            name="✅ Routines & Tasks Due",
+            value=tasks_due,
+            inline=False
+        )
+
     embeds.append(main_embed)
     
     # Project Portfolio embed
@@ -1697,7 +2157,14 @@ async def help_command(ctx):
             "!work-schedule [timeframe] - Flexible work schedule view",
             "!work-agenda - Comprehensive work agenda overview"
         ]
-        
+
+        task_commands = [
+            "!tasks - Recurring routines & to-dos due today",
+            "!add-task <desc> | <freq> [| time] [| date] - Add a routine/to-do",
+            "!done <task> - Mark a task done for today",
+            "!add-event <title> | <date> [| time] [| recurrence] - Add a calendar event"
+        ]
+
         email_commands = [
             "!priority-emails - Show unread priority emails",
             "!email-status - Email metrics and inbox overview"
@@ -1726,6 +2193,12 @@ async def help_command(ctx):
             inline=False
         )
         
+        embed.add_field(
+            name="✅ Routines, Tasks & Events",
+            value="\n".join([f"• {cmd}" for cmd in task_commands]),
+            inline=False
+        )
+
         embed.add_field(
             name="📧 Email Management",
             value="\n".join([f"• {cmd}" for cmd in email_commands]),
@@ -1859,6 +2332,94 @@ async def work_upcoming_command(ctx, days: int = 7):
     except Exception as e:
         print(f"❌ Work upcoming command error: {e}")
         await ctx.send("💼 Upcoming work events unavailable. Please try again.")
+
+@bot.command(name='tasks')
+async def tasks_command(ctx):
+    """Show recurring tasks and to-dos due today"""
+    try:
+        async with ctx.typing():
+            await ctx.send(get_tasks_due_today())
+    except Exception as e:
+        print(f"❌ Tasks command error: {e}")
+        await ctx.send("✅ Tasks unavailable. Please try again.")
+
+@bot.command(name='add-task')
+async def add_task_command(ctx, *, spec: str = None):
+    """Add a recurring routine or one-off to-do.
+
+    Format:  !add-task <description> | <frequency> [| <time>] [| <date>]
+    Examples:
+      !add-task Morning vitamins | daily | 7:00 AM
+      !add-task Team retro | weekly:Fri | 3:00 PM
+      !add-task Pay rent | monthly:1
+      !add-task Dentist appt | oneoff | 9:00 AM | 2026-07-02
+    """
+    if not spec:
+        await ctx.send(
+            "Usage: `!add-task <description> | <frequency> [| <time>] [| <date>]`\n"
+            "Frequencies: `daily`, `weekdays`, `weekends`, `weekly:Mon,Wed`, "
+            "`monthly:15`, `monthly:last`, or `oneoff` (with a date)."
+        )
+        return
+    try:
+        async with ctx.typing():
+            parts = [p.strip() for p in spec.split('|')]
+            task = parts[0]
+            frequency = parts[1] if len(parts) > 1 else ''
+            time = parts[2] if len(parts) > 2 else ''
+            date = parts[3] if len(parts) > 3 else ''
+            task_type = 'oneoff' if frequency.lower() == 'oneoff' else 'recurring'
+            if task_type == 'oneoff':
+                frequency = ''
+            await ctx.send(add_task(task, task_type=task_type, frequency=frequency, time=time, date=date))
+    except Exception as e:
+        print(f"❌ Add-task command error: {e}")
+        await ctx.send("❌ Could not add task. Please try again.")
+
+@bot.command(name='done')
+async def done_command(ctx, *, task_name: str = None):
+    """Mark a task done for today:  !done Morning vitamins"""
+    if not task_name:
+        await ctx.send("Usage: `!done <task name>`")
+        return
+    try:
+        async with ctx.typing():
+            await ctx.send(complete_task(task_name))
+    except Exception as e:
+        print(f"❌ Done command error: {e}")
+        await ctx.send("❌ Could not update task. Please try again.")
+
+@bot.command(name='add-event')
+async def add_event_command(ctx, *, spec: str = None):
+    """Add a calendar event (one-off or recurring).
+
+    Format:  !add-event <title> | <date> [| <time>] [| <recurrence>]
+    Examples:
+      !add-event Project kickoff | 2026-06-25 | 10:00 AM
+      !add-event Standup | 2026-06-23 | 9:15 AM | weekdays
+      !add-event Pay day | 2026-06-30 | | monthly:30
+    """
+    if not spec:
+        await ctx.send(
+            "Usage: `!add-event <title> | <date> [| <time>] [| <recurrence>]`\n"
+            "Date is `YYYY-MM-DD`. Recurrence: `daily`, `weekdays`, `weekends`, "
+            "`weekly:Mon,Wed`, `monthly:15`, `yearly`. Omit time for an all-day event."
+        )
+        return
+    try:
+        async with ctx.typing():
+            parts = [p.strip() for p in spec.split('|')]
+            title = parts[0]
+            date = parts[1] if len(parts) > 1 else ''
+            time = parts[2] if len(parts) > 2 else ''
+            recurrence = parts[3] if len(parts) > 3 else ''
+            await ctx.send(create_calendar_event(
+                summary=title, date=date or None, time=time or None,
+                recurrence=recurrence or None
+            ))
+    except Exception as e:
+        print(f"❌ Add-event command error: {e}")
+        await ctx.send("❌ Could not create event. Please try again.")
 
 @bot.command(name='work-briefing')
 async def work_briefing_command(ctx):
